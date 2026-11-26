@@ -257,6 +257,7 @@ int main(int argc, char **argv)
     char *ifName = NULL;
 
     int dataMcastSupplied = 0;
+    int blockSizeSupplied = 0;
     int mainSock;
 
     /* argument parsing */
@@ -354,6 +355,7 @@ int main(int argc, char **argv)
 		case 'b':
 		    net_config.blockSize = strtoui(optarg,0,0);
 		    net_config.blockSize -= net_config.blockSize % 4;
+		    blockSizeSupplied = 1;
 		    if (net_config.blockSize <= 0) {
 			perror("block size too small");
 			exit(1);
@@ -657,6 +659,13 @@ int main(int argc, char **argv)
 	perror("Make main sock");
 	exit(1);
     }
+
+    /* The default 1456 fills a 1500 byte packet with the 20 byte IPv4
+     * header. The IPv6 header is 40 bytes, so take 20 off the default,
+     * or every data packet would be fragmented. The receivers learn the
+     * block size from the sender. */
+    if(net_config.net_if->family == AF_INET6 && !blockSizeSupplied)
+	net_config.blockSize = 1436;
 
 #ifdef HAVE_DAEMON
     if(daemon_mode == 2) {
