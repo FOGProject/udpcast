@@ -14,7 +14,7 @@
 
 struct client_config {
     int socks[NR_CLIENT_SOCKS];
-    struct sockaddr_in serverAddr;
+    struct sockaddr_storage serverAddr;
     uint32_t clientNumber;
     int isStarted;
     pthread_t thread;

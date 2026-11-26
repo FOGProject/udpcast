@@ -12,7 +12,7 @@ struct  participantsDb {
     uint32_t nrParticipants;
     
     struct clientDesc {
-	struct sockaddr_in addr;
+	struct sockaddr_storage addr;
 	int used;
 	uint32_t capabilities;
 	unsigned int rcvbuf;
@@ -20,7 +20,7 @@ struct  participantsDb {
 };
 
 uint32_t addParticipant(participantsDb_t,
-			struct sockaddr_in *addr, 
+			struct sockaddr_storage *addr, 
 			uint32_t capabilities, 
 			unsigned int rcvbuf,
 			int pointopoint);
@@ -31,7 +31,7 @@ int isParticipantValid(struct participantsDb *db, uint32_t i) {
 
 int removeParticipant(struct participantsDb *db, uint32_t i) {
     if(isParticipantValid(db,i)) {
-	char ipBuffer[16];	
+	char ipBuffer[INET6_ADDRSTRLEN];	
 	flprintf("Disconnecting #%d (%s)\n", i, 
 		 getIpString(&db->clientTable[i].addr, ipBuffer));
 #ifdef USE_SYSLOG
@@ -45,7 +45,7 @@ int removeParticipant(struct participantsDb *db, uint32_t i) {
 }
 
 uint32_t lookupParticipant(struct participantsDb *db,
-			   struct sockaddr_in *addr) {
+			   struct sockaddr_storage *addr) {
     unsigned int i;
     for (i=0; i < MAX_CLIENTS; i++) {
 	if (db->clientTable[i].used && 
@@ -61,7 +61,7 @@ uint32_t nrParticipants(participantsDb_t db) {
 }
 
 uint32_t addParticipant(participantsDb_t db,
-			struct sockaddr_in *addr, 
+			struct sockaddr_storage *addr, 
 			uint32_t capabilities,
 			unsigned int rcvbuf,
 			int pointopoint) {
@@ -72,7 +72,7 @@ uint32_t addParticipant(participantsDb_t db,
 
     for (i=0; i < MAX_CLIENTS; i++) {
 	if (!db->clientTable[i].used) {
-	    char ipBuffer[16];
+	    char ipBuffer[INET6_ADDRSTRLEN];
 	    db->clientTable[i].addr = *addr;
 	    db->clientTable[i].used = 1;
 	    db->clientTable[i].capabilities = capabilities;
@@ -108,7 +108,7 @@ unsigned int getParticipantRcvBuf(participantsDb_t db, uint32_t i)
     return db->clientTable[i].rcvbuf;
 }
 
-struct sockaddr_in *getParticipantIp(participantsDb_t db,
+struct sockaddr_storage *getParticipantIp(participantsDb_t db,
 				     uint32_t i)
 {
     return &db->clientTable[i].addr;

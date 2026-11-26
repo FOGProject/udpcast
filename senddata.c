@@ -207,13 +207,14 @@ static int sendRawData(int sock,
     iov[1].iov_len = dataSize;
 
     hdr.msg_name = &config->dataMcastAddr;
-    hdr.msg_namelen = sizeof(struct sockaddr_in);
+    hdr.msg_namelen = config->dataMcastAddr.ss_family == AF_INET6 ?
+	sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
     hdr.msg_iov = iov;
     hdr.msg_iovlen  = 2;
     initMsgHdr(&hdr);
 
     packetSize = dataSize + headerSize;
-    rgWaitAll(config, sock, config->dataMcastAddr.sin_addr.s_addr, packetSize);
+    rgWaitAll(config, sock, getIpv4Addr(&config->dataMcastAddr), packetSize);
 
 #ifdef DEBUG_DROP
     if(random() % 1000 < DEBUG_DROP) {
@@ -224,7 +225,7 @@ static int sendRawData(int sock,
 
     ret = sendmsg(sock, &hdr, 0);
     if (ret < 0) {
-	char ipBuffer[16];
+	char ipBuffer[INET6_ADDRSTRLEN];
 	udpc_fatal(1, "Could not broadcast data packet to %s:%d (%s)\n",
 		   getIpString(&config->dataMcastAddr, ipBuffer),
 		   getPort(&config->dataMcastAddr),
@@ -497,7 +498,7 @@ static int sendReqack(struct slice *slice, struct net_config *net_config,
     slice->sl_reqack.ra.rxmit = htonl(slice->rxmitId);
     
     rgWaitAll(net_config, sock,
-	      net_config->dataMcastAddr.sin_addr.s_addr,
+	      getIpv4Addr(&net_config->dataMcastAddr),
 	      sizeof(slice->sl_reqack));
 #if DEBUG
     flprintf("sending reqack for slice %d\n", slice->sliceNo);
@@ -692,7 +693,7 @@ static THREAD_RETURN returnChannelMain(void *args) {
     struct returnChannel *returnChannel = (struct returnChannel *) args;
 
     while(1) {
-	struct sockaddr_in from;
+	struct sockaddr_storage from;
 	uint32_t clNo;
 	unsigned int pos = pc_getConsumerPosition(returnChannel->freeSpace);
 	pc_consumeAny(returnChannel->freeSpace);

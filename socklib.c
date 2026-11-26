@@ -24,6 +24,11 @@
 # include <sys/ioctl.h>
 #endif
 
+#ifndef __MINGW32__
+/* For getifaddrs(): SIOCGIFCONF lists only IPv4 addresses */
+# include <ifaddrs.h>
+#endif
+
 #ifdef __MINGW32__
 
 #include <ws2tcpip.h>
@@ -188,6 +193,25 @@ int makeSockAddr(char *hostname, in_port_t port, struct sockaddr_in *addr)
     return 0;
 }
 
+#define getSockaddrIn(addr) ((struct sockaddr_in *)(void*)(addr))
+#define getSinAddr(addr) (getSockaddrIn(addr)->sin_addr)
+#define getSockaddrIn6(addr) ((struct sockaddr_in6 *)(void*)(addr))
+
+/* Length to pass to bind() and sendto() for this address's family */
+static socklen_t sockLen(struct sockaddr_storage *addr) {
+    if(addr->ss_family == AF_INET6)
+	return sizeof(struct sockaddr_in6);
+    return sizeof(struct sockaddr_in);
+}
+
+/* Link-local unicast and link-scope multicast addresses only mean
+ * something together with an interface. bind() refuses them without
+ * one. */
+static int needsScope(struct in6_addr *addr) {
+    return IN6_IS_ADDR_LINKLOCAL(addr) || IN6_IS_ADDR_MC_LINKLOCAL(addr) ||
+	IN6_IS_ADDR_MC_NODELOCAL(addr);
+}
+
 #ifdef HAVE_PTON
 # define INET_ATON(a,i) inet_pton(AF_INET,a,i)
 #else
@@ -209,17 +233,51 @@ static inline int INET_ATON(const char *a, struct in_addr *i) {
 #endif
 
 
+/* mcast is the multicast address for ADDR_TYPE_MCAST, else unused.
+ * A multicast address brings its own family; the other types take the
+ * family of the interface, which is the family of the session. */
 static int initSockAddress(addr_type_t addr_type,
 			   net_if_t *net_if,
-			   in_addr_t ip,
+			   struct sockaddr_storage *mcast,
 			   unsigned short port,
-			   struct sockaddr_in *addr) {
-    memset ((char *) addr, 0, sizeof(struct sockaddr_in));
-    addr->sin_family = AF_INET;
-    addr->sin_port = htons(port);
+			   struct sockaddr_storage *sa) {
+    struct sockaddr_in *addr = getSockaddrIn(sa);
+    int family;
 
     if(!net_if && addr_type != ADDR_TYPE_MCAST)
 	udpc_fatal(1, "initSockAddr without ifname\n");
+
+    if(addr_type == ADDR_TYPE_MCAST)
+	family = mcast ? mcast->ss_family : AF_INET;
+    else
+	family = net_if->family;
+
+    memset ((char *) sa, 0, sizeof(*sa));
+
+    if(family == AF_INET6) {
+	struct sockaddr_in6 *addr6 = getSockaddrIn6(sa);
+	addr6->sin6_family = AF_INET6;
+	addr6->sin6_port = htons(port);
+	switch(addr_type) {
+	case ADDR_TYPE_UCAST:
+	    addr6->sin6_addr = net_if->addr6;
+	    break;
+	case ADDR_TYPE_BCAST:
+	    /* IPv6 has no broadcast. A zero address already means
+	     * "no broadcast on this interface" to the callers. */
+	    break;
+	case ADDR_TYPE_MCAST:
+	    if(mcast)
+		addr6->sin6_addr = getSockaddrIn6(mcast)->sin6_addr;
+	    break;
+	}
+	if(net_if && needsScope(&addr6->sin6_addr))
+	    addr6->sin6_scope_id = net_if->ifindex6;
+	return 0;
+    }
+
+    addr->sin_family = AF_INET;
+    addr->sin_port = htons(port);
 
     switch(addr_type) {
     case ADDR_TYPE_UCAST:
@@ -229,33 +287,34 @@ static int initSockAddress(addr_type_t addr_type,
 	addr->sin_addr = net_if->bcast;
 	break;
     case ADDR_TYPE_MCAST:
-	addr->sin_addr.s_addr = ip;
+	addr->sin_addr.s_addr = mcast ? getSinAddr(mcast).s_addr : 0;
 	break;
     }
     return 0;
 }
 
-int getMyAddress(net_if_t *net_if, struct sockaddr_in *addr) {
-    return initSockAddress(ADDR_TYPE_UCAST, net_if, INADDR_ANY, 0, addr);
+int getMyAddress(net_if_t *net_if, struct sockaddr_storage *addr) {
+    return initSockAddress(ADDR_TYPE_UCAST, net_if, NULL, 0, addr);
 }
 
 
-int getBroadCastAddress(net_if_t *net_if, struct sockaddr_in *addr,
+int getBroadCastAddress(net_if_t *net_if, struct sockaddr_storage *addr,
 			in_port_t port){
-    int r= initSockAddress(ADDR_TYPE_BCAST, net_if, INADDR_ANY, port, addr);
-    if(addr->sin_addr.s_addr == 0) {
+    int r= initSockAddress(ADDR_TYPE_BCAST, net_if, NULL, port, addr);
+    if(addr->ss_family == AF_INET && getSinAddr(addr).s_addr == 0) {
       /* Quick hack to make it work for loopback */
-      struct sockaddr_in ucast;
-      initSockAddress(ADDR_TYPE_UCAST, net_if, INADDR_ANY, port, &ucast);
+      struct sockaddr_storage ucast;
+      initSockAddress(ADDR_TYPE_UCAST, net_if, NULL, port, &ucast);
 
-      if((ntohl(ucast.sin_addr.s_addr) & 0xff000000) == 0x7f000000)
-	addr->sin_addr.s_addr = ucast.sin_addr.s_addr;
+      if((ntohl(getSinAddr(&ucast).s_addr) & 0xff000000) == 0x7f000000)
+	getSinAddr(addr).s_addr = getSinAddr(&ucast).s_addr;
     }
     return r;
 }
 
-static int mcastListen(int sock, net_if_t *net_if, struct sockaddr_in *addr,
-		       struct in_addr *src);
+static int mcastListen(int sock, net_if_t *net_if,
+		       struct sockaddr_storage *addr,
+		       struct sockaddr_storage *src);
 
 static int safe_inet_aton(const char *address, struct in_addr *ip) {
     if(!INET_ATON(address, ip))
@@ -264,35 +323,39 @@ static int safe_inet_aton(const char *address, struct in_addr *ip) {
 }
 
 
-int getMcastAllAddress(struct sockaddr_in *addr, const char *address,
-		       in_port_t port){
-    struct in_addr ip;
-    int ret;
+int getMcastAllAddress(net_if_t *net_if, struct sockaddr_storage *addr,
+		       const char *address, in_port_t port){
+    struct sockaddr_storage ip;
 
-    if(address == NULL || address[0] == '\0')
-	safe_inet_aton("224.0.0.1", &ip);
-    else {
-	if((ret=safe_inet_aton(address, &ip))<0)
-	   return ret;
-    }
-    return initSockAddress(ADDR_TYPE_MCAST, NULL, ip.s_addr, port, addr);
+    clearIp(&ip);
+    if(address == NULL || address[0] == '\0') {
+	/* IPv6 has no 224.0.0.1. Its all-nodes group ff02::1 has the
+	 * same link scope and the same members. Snooping switches flood
+	 * both. */
+	if(net_if && net_if->family == AF_INET6)
+	    setIpFromString(&ip, "ff02::1");
+	else
+	    setIpFromString(&ip, "224.0.0.1");
+    } else
+	setIpFromString(&ip, (char *) address);
+    return initSockAddress(ADDR_TYPE_MCAST, net_if, &ip, port, addr);
 }
 
 
-ssize_t doSend(int s, void *message, size_t len, struct sockaddr_in *to) {
+ssize_t doSend(int s, void *message, size_t len, struct sockaddr_storage *to) {
 /*    flprintf("sent: %08x %d\n", *(int*) message, len);*/
 #ifdef LOSSTEST
     loseSendPacket();
 #endif
-    return sendto(s, message, len, 0, (struct sockaddr*) to, sizeof(*to));
+    return sendto(s, message, len, 0, (struct sockaddr*) to, sockLen(to));
 }
 
 ssize_t doReceive(int s, void *message, size_t len,
-		  struct sockaddr_in *from, in_port_t portBase) {
+		  struct sockaddr_storage *from, in_port_t portBase) {
     socklen_t slen;
     ssize_t r;
     unsigned short port;
-    char ipBuffer[16];
+    char ipBuffer[INET6_ADDRSTRLEN];
 
     slen = sizeof(*from);
 #ifdef LOSSTEST
@@ -301,11 +364,11 @@ ssize_t doReceive(int s, void *message, size_t len,
     r = recvfrom(s, message, len, 0, (struct sockaddr *)from, &slen);
     if (r < 0)
 	return r;
-    port = ntohs(from->sin_port);
+    port = getPort(from);
     if(port != RECEIVER_PORT(portBase) && port != SENDER_PORT(portBase)) {
 	udpc_flprintf("Bad message from port %s.%d\n",
 		      getIpString(from, ipBuffer),
-		      ntohs(((struct sockaddr_in *)from)->sin_port));
+		      port);
 	return -1;
     }
 /*    flprintf("recv: %08x %d\n", *(int*) message, r);*/
@@ -348,6 +411,13 @@ int setSocketToBroadcast(int sock) {
 }
 
 int setTtl(int sock, int ttl) {
+    struct sockaddr_storage me;
+    socklen_t len = sizeof(me);
+    /* IPv6 calls the TTL the hop limit. It is set on the IPv6 level. */
+    if(getsockname(sock, (struct sockaddr *) &me, &len) == 0 &&
+       me.ss_family == AF_INET6)
+	return setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_HOPS,
+			  (char*)&ttl, sizeof(int));
     /* set the socket to broadcast */
     return setsockopt(sock, SOL_IP, IP_MULTICAST_TTL, (char*)&ttl, sizeof(int));
 }
@@ -357,9 +427,6 @@ int setTtl(int sock, int ttl) {
 #else
 # define IP_MREQN ip_mreq
 #endif
-
-#define getSockaddrIn(addr) ((struct sockaddr_in *)(void*)(addr))
-#define getSinAddr(addr) (getSockaddrIn(addr)->sin_addr)
 
 
 /**
@@ -408,16 +475,31 @@ struct in_addr getSinAddr(struct sockaddr_in *addr) {
  * get traffic sent to another multicast address with same port.
  * For SSM networks (232.0.0.0/8), pass source of server as well, if available.
  */
-static int mcastListen(int sock, net_if_t *net_if, struct sockaddr_in *addr,
-		       struct in_addr *src) {
+static int mcastListen(int sock, net_if_t *net_if,
+		       struct sockaddr_storage *addr,
+		       struct sockaddr_storage *src) {
+    if(addr->ss_family == AF_INET6) {
+	/* IPv6 joins every group any-source. Source-specific joins
+	 * (ff3x::) are not ported; an any-source join still receives
+	 * the data. */
+	struct ipv6_mreq mreq6;
+	mreq6.ipv6mr_multiaddr = getSockaddrIn6(addr)->sin6_addr;
+	mreq6.ipv6mr_interface = net_if->ifindex6;
+	if(setsockopt(sock, IPPROTO_IPV6, IPV6_JOIN_GROUP,
+		      (char*)&mreq6, sizeof(mreq6)) < 0) {
+	    perror("Subscribe to multicast group");
+	    exit(1);
+	}
+	return 0;
+    }
 #ifdef IP_ADD_SOURCE_MEMBERSHIP
-    if((addr->sin_addr.s_addr & htonl(0xff000000)) == htonl(0xe8000000) &&
+    if((getSinAddr(addr).s_addr & htonl(0xff000000)) == htonl(0xe8000000) &&
        src != NULL) {
 	int r;
 	struct ip_mreq_source ms;
-	ms.imr_multiaddr = addr->sin_addr;
+	ms.imr_multiaddr = getSinAddr(addr);
 	ms.imr_interface = net_if->addr;
-	ms.imr_sourceaddr = *src;
+	ms.imr_sourceaddr = getSinAddr(src);
 	r=setsockopt(sock, SOL_IP, IP_ADD_SOURCE_MEMBERSHIP,
 			  (char*)&ms, sizeof(ms));
 	if(r < 0) {
@@ -432,11 +514,22 @@ static int mcastListen(int sock, net_if_t *net_if, struct sockaddr_in *addr,
 }
 
 
-int setMcastDestination(int sock, net_if_t *net_if, struct sockaddr_in *addr) {
+int setMcastDestination(int sock, net_if_t *net_if,
+			struct sockaddr_storage *addr) {
+    if(addr->ss_family == AF_INET6) {
+	/* IPv6 names the outgoing interface by its index */
+	unsigned int ifindex = net_if->ifindex6;
+	if(setsockopt(sock, IPPROTO_IPV6, IPV6_MULTICAST_IF,
+		      (char*)&ifindex, sizeof(ifindex)) < 0) {
+	    perror("Set multicast send interface");
+	    exit(1);
+	}
+	return 0;
+    }
 #ifdef WINDOWS
     /* IP_MULTICAST_IF not correctly supported on Cygwin */
     int r;
-    struct sockaddr_in interface_addr;
+    struct sockaddr_storage interface_addr;
     struct in_addr if_addr;
     getMyAddress(net_if, &interface_addr);
     if_addr = getSinAddr(&interface_addr);
@@ -557,6 +650,126 @@ int isFullDuplex(int s, const char *ifname) {
 }
 
 
+#ifndef __MINGW32__
+/**
+ * IPv6 counterpart of the SIOCGIFCONF scan in getNetIf(). SIOCGIFCONF
+ * returns only IPv4 addresses, so this uses getifaddrs(). It scores
+ * addresses the same way. IPv6 has no broadcast, so the bonus that
+ * IPv4 gives a broadcast-capable interface goes to an address that is
+ * not link-local instead: that is the address the peers can route to.
+ * If nothing matches, it returns NULL, or exits when mustFind is set.
+ */
+static net_if_t *getNetIf6(const char *wanted, int mustFind) {
+    struct ifaddrs *ifap, *ifa, *chosen=NULL;
+    struct in6_addr wantedAddress;
+    int isAddress=0;
+    int lastGoodness=0;
+    size_t wantedLen = wanted ? strlen(wanted) : 0;
+    net_if_t *net_if;
+    int s;
+
+    if(wanted && inet_pton(AF_INET6, wanted, &wantedAddress) == 1)
+	isAddress=1;
+
+    if(getifaddrs(&ifap) < 0) {
+	perror("udpcast: getifaddrs: ");
+	exit(1);
+    }
+
+    s = socket(PF_INET6, SOCK_DGRAM, 0);
+    if (s < 0) {
+	perror("make socket");
+	exit(1);
+    }
+
+    for(ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+	struct in6_addr *iaddr;
+	int goodness;
+
+	if(ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET6)
+	    continue;
+	iaddr = &getSockaddrIn6(ifa->ifa_addr)->sin6_addr;
+
+	if(wanted) {
+	    if(isAddress && IN6_ARE_ADDR_EQUAL(iaddr, &wantedAddress)) {
+		goodness=8;
+	    } else if(strcmp(wanted, ifa->ifa_name) ==0) {
+		/* perfect match on interface name */
+		goodness=12;
+	    } else if(strncmp(wanted, ifa->ifa_name, wantedLen) ==0) {
+		/* prefix match on interface name */
+		goodness=7;
+	    } else {
+		/* no match, try next */
+		continue;
+	    }
+	} else {
+	    if(IN6_IS_ADDR_UNSPECIFIED(iaddr)) {
+		goodness = 1;
+	    } else if(IN6_IS_ADDR_LOOPBACK(iaddr)) {
+		goodness = 2;
+	    } else if(strcmp("eth0", ifa->ifa_name) == 0 ||
+		      strcmp("en0",  ifa->ifa_name) == 0) {
+		goodness = 6;
+	    } else if(strncmp("eth0:", ifa->ifa_name, 5) == 0) {
+		goodness = 5;
+	    } else if(strncmp("eth", ifa->ifa_name, 3) == 0 ||
+		      strncmp("en",  ifa->ifa_name, 2) == 0) {
+		goodness = 4;
+	    } else {
+		goodness = 3;
+	    }
+	}
+
+	if(hasLink(s, ifa->ifa_name))
+	    goodness += 3;
+
+	goodness = goodness * 2;
+	if(!IN6_IS_ADDR_LINKLOCAL(iaddr))
+	    goodness++;
+
+	if(goodness > lastGoodness) {
+	    chosen = ifa;
+	    lastGoodness = goodness;
+	}
+    }
+    close(s);
+
+    if(!chosen) {
+	if(mustFind) {
+	    fprintf(stderr, "No suitable IPv6 network interface found\n");
+	    fprintf(stderr, "The following interfaces are available:\n");
+	    for(ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+		char buffer[INET6_ADDRSTRLEN];
+		if(ifa->ifa_addr == NULL ||
+		   ifa->ifa_addr->sa_family != AF_INET6)
+		    continue;
+		fprintf(stderr, "\t%s\t%s\n", ifa->ifa_name,
+			inet_ntop(AF_INET6,
+				  &getSockaddrIn6(ifa->ifa_addr)->sin6_addr,
+				  buffer, sizeof(buffer)));
+	    }
+	    exit(1);
+	}
+	freeifaddrs(ifap);
+	return NULL;
+    }
+
+    net_if = MALLOC(net_if_t);
+    if(net_if == NULL)
+	udpc_fatal(1, "Out of memory error");
+    net_if->family = AF_INET6;
+    net_if->name = strdup(chosen->ifa_name);
+    net_if->addr6 = getSockaddrIn6(chosen->ifa_addr)->sin6_addr;
+    net_if->ifindex6 = if_nametoindex(chosen->ifa_name);
+#ifdef SIOCGIFINDEX
+    net_if->index = (int) net_if->ifindex6;
+#endif
+    freeifaddrs(ifap);
+    return net_if;
+}
+#endif /* __MINGW32__ */
+
 /**
  * Canonize interface name. If attempt is not NULL, pick the interface
  * which has that address.
@@ -568,7 +781,7 @@ int isFullDuplex(int s, const char *ifname) {
  * 5. localhost
  * 6. zero address
  */
-net_if_t *getNetIf(const char *wanted) {
+net_if_t *getNetIf(const char *wanted, int family) {
 #ifndef __MINGW32__
 	struct ifreq *ifrp, *chosen;
 	uintptr_t ifend;
@@ -600,6 +813,17 @@ net_if_t *getNetIf(const char *wanted) {
 	if(wanted == NULL) {
 	    wanted = getenv("IFNAME");
 	}
+
+#ifndef __MINGW32__
+	/* An IPv6 address given as the interface makes the session IPv6.
+	 * Without any hint, IPv4 is tried first, as before. */
+	if(family == AF_UNSPEC && wanted && getAddrFamily(wanted) == AF_INET6)
+	    family = AF_INET6;
+	if(family == AF_INET6)
+	    return getNetIf6(wanted, 1);
+#else
+	(void) family;
+#endif /* __MINGW32__ */
 
 	if(wanted && INET_ATON(wanted, &wantedAddress))
 	    isAddress=1;
@@ -716,24 +940,37 @@ net_if_t *getNetIf(const char *wanted) {
 	}
 
 
+	if(!chosen && family == AF_UNSPEC) {
+	    /* No IPv4 address matched. The interface may be IPv6-only. */
+	    net_if_t *net_if6 = getNetIf6(wanted, 0);
+	    if(net_if6 != NULL) {
+		close(s);
+		free(ifc.ifc_buf);
+		free(net_if);
+		return net_if6;
+	    }
+	}
+
 	if(!chosen) {
 	    fprintf(stderr, "No suitable network interface found\n");
 	    fprintf(stderr, "The following interfaces are available:\n");
 
 	    for (ifrp = ifc.ifc_req ; (uintptr_t)ifrp < ifend; ifrp++) {
-		char buffer[16];
+		char buffer[INET6_ADDRSTRLEN];
 
 		if(ifrp->ifr_addr.sa_family != PF_INET)
 		    continue;
 
 		fprintf(stderr, "\t%s\t%s\n",
 			ifrp->ifr_name,
-			udpc_getIpString(getSockaddrIn(&ifrp->ifr_addr), buffer)
+			udpc_getIpString((struct sockaddr_storage *)
+					 (void *) &ifrp->ifr_addr, buffer)
 			);
 	    }
 	    exit(1);
 	}
 
+	net_if->family = AF_INET;
 	net_if->name = strdup(chosen->ifr_name);
 
 #ifdef HAVE_STRUCT_IP_MREQN_IMR_IFINDEX
@@ -857,12 +1094,13 @@ net_if_t *getNetIf(const char *wanted) {
 	    fprintf(stderr, "The following interfaces are available:\n");
 
 	    for(i=0; i<iptab->dwNumEntries; i++) {
-		char buffer[16];
-		struct sockaddr_in addr;
+		char buffer[INET6_ADDRSTRLEN];
+		struct sockaddr_storage addr;
 		MIB_IFROW *ifrow;
 		char *name=NULL;
 		iprow = &iptab->table[i];
-		addr.sin_addr.s_addr = iprow->dwAddr;
+		addr.ss_family = AF_INET;
+		getSinAddr(&addr).s_addr = iprow->dwAddr;
 		ifrow = getIfRow(iftab, iprow->dwIndex);
 		name = fmtName(ifrow);
 		fprintf(stderr, " %15s  %s\n",
@@ -874,6 +1112,7 @@ net_if_t *getNetIf(const char *wanted) {
 	    exit(1);
 	}
 
+	net_if->family = AF_INET;
 	net_if->bcast.s_addr = net_if->addr.s_addr = chosen->dwAddr;
 	if(chosen->dwBCastAddr)
 	    net_if->bcast.s_addr |= ~chosen->dwMask;
@@ -903,12 +1142,11 @@ net_if_t *getNetIf(const char *wanted) {
  */
 int makeSocket(addr_type_t addr_type,
 	       net_if_t *net_if,
-	       struct sockaddr_in *tmpl,
+	       struct sockaddr_storage *tmpl,
 	       in_port_t port,
-	       struct in_addr *src) {
+	       struct sockaddr_storage *src) {
     int ret, s;
-    struct sockaddr_in myaddr;
-    in_addr_t ip=0;
+    struct sockaddr_storage myaddr;
 
 #ifdef WINDOWS
     static int lastSocket=-1;
@@ -921,28 +1159,28 @@ int makeSocket(addr_type_t addr_type,
 	return -1;
 #endif
 
-    s = socket(PF_INET, SOCK_DGRAM, 0);
+    /* All sockets of a session have the family of its interface */
+    s = socket(net_if->family == AF_INET6 ? PF_INET6 : PF_INET,
+	       SOCK_DGRAM, 0);
     if (s < 0) {
 	perror("make socket");
 	exit(1);
     }
 
-    if(addr_type == ADDR_TYPE_MCAST && tmpl != NULL) {
-	ip = tmpl->sin_addr.s_addr;
-    }
-
-    ret = initSockAddress(addr_type, net_if, ip, port, &myaddr);
+    ret = initSockAddress(addr_type, net_if,
+			  addr_type == ADDR_TYPE_MCAST ? tmpl : NULL,
+			  port, &myaddr);
     if(ret < 0)
 	udpc_fatal(1, "Could not get socket address fot %d/%s",
 		   addr_type, net_if->name);
-    if(addr_type == ADDR_TYPE_BCAST && myaddr.sin_addr.s_addr == 0) {
+    if(addr_type == ADDR_TYPE_BCAST && ipIsZero(&myaddr)) {
       /* Attempting to bind to broadcast address on not-broadcast media ... */
       closesocket(s);
       return -1;
     }
-    ret = bind(s, (struct sockaddr *) &myaddr, sizeof(myaddr));
+    ret = bind(s, (struct sockaddr *) &myaddr, sockLen(&myaddr));
     if (ret < 0) {
-	char buffer[16];
+	char buffer[INET6_ADDRSTRLEN];
 	udpc_fatal(1, "bind socket to %s:%d (%s)\n",
 		   udpc_getIpString(&myaddr, buffer),
 		   udpc_getPort(&myaddr),
@@ -959,15 +1197,22 @@ int makeSocket(addr_type_t addr_type,
 
 void printMyIp(net_if_t *net_if)
 {
-    char buffer[16];
-    struct sockaddr_in myaddr;
+    char buffer[INET6_ADDRSTRLEN];
+    struct sockaddr_storage myaddr;
 
     getMyAddress(net_if, &myaddr);
     udpc_flprintf("%s", udpc_getIpString(&myaddr,buffer));
 }
 
-char *udpc_getIpString(struct sockaddr_in *addr, char *buffer) {
-    unsigned long iaddr = htonl(getSinAddr(addr).s_addr);
+char *udpc_getIpString(struct sockaddr_storage *addr, char *buffer) {
+    unsigned long iaddr;
+    if(addr->ss_family == AF_INET6) {
+	/* Plain address, no brackets and no %scope, so that it stays one
+	 * word in "New connection from %s" and "Disconnecting #%d (%s)" */
+	return (char *) inet_ntop(AF_INET6, &getSockaddrIn6(addr)->sin6_addr,
+				  buffer, INET6_ADDRSTRLEN);
+    }
+    iaddr = htonl(getSinAddr(addr).s_addr);
     sprintf(buffer,"%ld.%ld.%ld.%ld",
 	    (iaddr >> 24) & 0xff,
 	    (iaddr >> 16) & 0xff,
@@ -976,58 +1221,149 @@ char *udpc_getIpString(struct sockaddr_in *addr, char *buffer) {
     return buffer;
 }
 
-int ipIsEqual(struct sockaddr_in *left, struct sockaddr_in *right) {
+int ipIsEqual(struct sockaddr_storage *left, struct sockaddr_storage *right) {
+    if(left->ss_family == AF_INET6 || right->ss_family == AF_INET6)
+	return left->ss_family == right->ss_family &&
+	    IN6_ARE_ADDR_EQUAL(&getSockaddrIn6(left)->sin6_addr,
+			       &getSockaddrIn6(right)->sin6_addr);
     return getSinAddr(left).s_addr == getSinAddr(right).s_addr;
 }
 
-int ipIsZero(struct sockaddr_in *ip) {
+int ipIsZero(struct sockaddr_storage *ip) {
+    if(ip->ss_family == AF_INET6)
+	return IN6_IS_ADDR_UNSPECIFIED(&getSockaddrIn6(ip)->sin6_addr);
     return getSinAddr(ip).s_addr == 0;
 }
 
-unsigned short udpc_getPort(struct sockaddr_in *addr) {
+/* sin_port and sin6_port sit at the same offset, so the port helpers
+ * work for both families unchanged */
+unsigned short udpc_getPort(struct sockaddr_storage *addr) {
     return ntohs(((struct sockaddr_in *) addr)->sin_port);
 }
 
-void setPort(struct sockaddr_in *addr, unsigned short port) {
+void setPort(struct sockaddr_storage *addr, unsigned short port) {
     ((struct sockaddr_in *) addr)->sin_port = htons(port);
 }
 
 
-void clearIp(struct sockaddr_in *addr) {
-    addr->sin_addr.s_addr = 0;
-    addr->sin_family = AF_INET;
+void clearIp(struct sockaddr_storage *addr) {
+    /* Also clear the IPv6 fields, so that the address reads as zero
+     * whatever family is set on it later. The port is kept, as before. */
+    getSockaddrIn6(addr)->sin6_flowinfo = 0;
+    memset(&getSockaddrIn6(addr)->sin6_addr, 0, sizeof(struct in6_addr));
+    getSockaddrIn6(addr)->sin6_scope_id = 0;
+    getSinAddr(addr).s_addr = 0;
+    addr->ss_family = AF_INET;
 }
 
-void setIpFromString(struct sockaddr_in *addr, char *ip) {
-    safe_inet_aton(ip, &addr->sin_addr);
-    addr->sin_family = AF_INET;
+void setIpFromString(struct sockaddr_storage *addr, char *ip) {
+    /* Only IPv6 addresses contain a colon. Everything else is parsed
+     * as before, with the same error. */
+    if(strchr(ip, ':') != NULL) {
+	struct sockaddr_in6 *addr6 = getSockaddrIn6(addr);
+	if(inet_pton(AF_INET6, ip, &addr6->sin6_addr) != 1)
+	    udpc_fatal(-1, "Bad address %s", ip);
+	addr6->sin6_flowinfo = 0;
+	addr6->sin6_scope_id = 0;
+	addr6->sin6_family = AF_INET6;
+	return;
+    }
+    safe_inet_aton(ip, &getSinAddr(addr));
+    addr->ss_family = AF_INET;
 }
 
-void copyIpFrom(struct sockaddr_in *dst, struct sockaddr_in *src) {
-    dst->sin_addr = src->sin_addr;
-    dst->sin_family = src->sin_family;
+void copyIpFrom(struct sockaddr_storage *dst, struct sockaddr_storage *src) {
+    if(src->ss_family == AF_INET6) {
+	getSockaddrIn6(dst)->sin6_flowinfo = 0;
+	getSockaddrIn6(dst)->sin6_addr = getSockaddrIn6(src)->sin6_addr;
+	getSockaddrIn6(dst)->sin6_scope_id = getSockaddrIn6(src)->sin6_scope_id;
+    } else
+	getSinAddr(dst) = getSinAddr(src);
+    dst->ss_family = src->ss_family;
 }
 
-void getDefaultMcastAddress(net_if_t *net_if, struct sockaddr_in *mcast) {
+void getDefaultMcastAddress(net_if_t *net_if, struct sockaddr_storage *mcast) {
     getMyAddress(net_if, mcast);
-    mcast->sin_addr.s_addr &= htonl(0x0001ffff);
-    mcast->sin_addr.s_addr |= htonl(0xe9fe0000);
-    
+    if(mcast->ss_family == AF_INET6) {
+	/* ff15::7564:0:X:Y, where X:Y are the low 32 bits of the sender's
+	 * address. Like the IPv4 default (233.254/15 plus the low address
+	 * bits), senders on one link get different groups, and the low 32
+	 * bits are also the Ethernet multicast MAC (33:33:...), so
+	 * switches keep them apart. ff15 is a transient, site-scope
+	 * group: like the IPv4 group, it can cross routers as far as
+	 * --ttl allows. 7564 is "ud", for udpcast. */
+	struct sockaddr_in6 *mcast6 = getSockaddrIn6(mcast);
+	memset(mcast6->sin6_addr.s6_addr, 0, 12);
+	mcast6->sin6_addr.s6_addr[0] = 0xff;
+	mcast6->sin6_addr.s6_addr[1] = 0x15;
+	mcast6->sin6_addr.s6_addr[8] = 0x75;
+	mcast6->sin6_addr.s6_addr[9] = 0x64;
+	mcast6->sin6_scope_id = 0;
+	return;
+    }
+    getSinAddr(mcast).s_addr &= htonl(0x0001ffff);
+    getSinAddr(mcast).s_addr |= htonl(0xe9fe0000);
+
 }
 
 
-void copyToMessage(unsigned char *dst, struct sockaddr_in *src) {
-    memcpy(dst, (char *) &((struct sockaddr_in *)src)->sin_addr,
+/* family is the session's. The message has room for 16 bytes. IPv4
+ * still copies only 4, so an IPv4 session sends what it always sent. An
+ * IPv6 session always fills all 16, zero if the address is cleared. */
+void copyToMessage(unsigned char *dst, struct sockaddr_storage *src,
+		   int family) {
+    if(family == AF_INET6) {
+	if(src->ss_family == AF_INET6)
+	    memcpy(dst, &getSockaddrIn6(src)->sin6_addr,
+		   sizeof(struct in6_addr));
+	else
+	    memset(dst, 0, sizeof(struct in6_addr));
+	return;
+    }
+    memcpy(dst, (char *) &getSinAddr(src),
 	   sizeof(struct in_addr));
 }
 
 
-void copyFromMessage(struct sockaddr_in *dst, unsigned char *src) {
-    memcpy((char *) &dst->sin_addr, src, sizeof(struct in_addr));
+/* family is the session's, taken from the sender's address. */
+void copyFromMessage(struct sockaddr_storage *dst, unsigned char *src,
+		     int family) {
+    if(family == AF_INET6) {
+	struct sockaddr_in6 *dst6 = getSockaddrIn6(dst);
+	dst6->sin6_family = AF_INET6;
+	dst6->sin6_flowinfo = 0;
+	dst6->sin6_scope_id = 0;
+	memcpy(&dst6->sin6_addr, src, sizeof(struct in6_addr));
+	return;
+    }
+    memcpy((char *) &getSinAddr(dst), src, sizeof(struct in_addr));
 }
 
-int isAddressEqual(struct sockaddr_in *a, struct sockaddr_in *b) {
+int isAddressEqual(struct sockaddr_storage *a, struct sockaddr_storage *b) {
+    if(a->ss_family == AF_INET6 || b->ss_family == AF_INET6)
+	/* Family, port and address, like the 8 bytes compared for IPv4 */
+	return a->ss_family == b->ss_family &&
+	    getSockaddrIn6(a)->sin6_port == getSockaddrIn6(b)->sin6_port &&
+	    IN6_ARE_ADDR_EQUAL(&getSockaddrIn6(a)->sin6_addr,
+			       &getSockaddrIn6(b)->sin6_addr);
     return !memcmp((char *) a, (char *)b, 8);
+}
+
+int getAddrFamily(const char *address) {
+    struct in6_addr addr6;
+    struct in_addr addr;
+    if(address == NULL)
+	return AF_UNSPEC;
+    if(strchr(address, ':') != NULL)
+	return inet_pton(AF_INET6, address, &addr6) == 1 ?
+	    AF_INET6 : AF_UNSPEC;
+    return INET_ATON(address, &addr) ? AF_INET : AF_UNSPEC;
+}
+
+in_addr_t getIpv4Addr(struct sockaddr_storage *addr) {
+    if(addr->ss_family == AF_INET6)
+	return 0;
+    return getSinAddr(addr).s_addr;
 }
 
 unsigned int parseSize(char *sizeString) {
@@ -1115,8 +1451,11 @@ void closeSock(int *socks, int nr, int target) {
     closesocket(sock);
 }
 
-int isMcastAddress(struct sockaddr_in *addr) {
-    int ip = ntohl(addr->sin_addr.s_addr) >> 24;
+int isMcastAddress(struct sockaddr_storage *addr) {
+    int ip;
+    if(addr->ss_family == AF_INET6)
+	return IN6_IS_ADDR_MULTICAST(&getSockaddrIn6(addr)->sin6_addr);
+    ip = ntohl(getSinAddr(addr).s_addr) >> 24;
     return ip >= 0xe0 && ip < 0xf0;
 }
 

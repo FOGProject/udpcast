@@ -57,8 +57,8 @@ struct net_config {
     in_port_t portBase; /* Port base */
     unsigned int blockSize;
     unsigned int sliceSize;
-    struct sockaddr_in controlMcastAddr;
-    struct sockaddr_in dataMcastAddr;
+    struct sockaddr_storage controlMcastAddr;
+    struct sockaddr_storage dataMcastAddr;
     const char *mcastRdv;
     int ttl;
     int nrGovernors;

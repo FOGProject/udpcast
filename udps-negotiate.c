@@ -44,7 +44,7 @@ static int isPointToPoint(participantsDb_t db, int flags) {
 static int sendConnectionReply(participantsDb_t db,
 			       int sock,
 			       struct net_config *config,
-			       struct sockaddr_in *client, 
+			       struct sockaddr_storage *client,
 			       unsigned int capabilities,
 			       unsigned int rcvbuf) {
     struct connectReply reply;
@@ -72,9 +72,10 @@ static int sendConnectionReply(participantsDb_t db,
 
     /* new parameters: always big endian */
     reply.capabilities = ntohl(config->capabilities);
-    copyToMessage(reply.mcastAddr,&config->dataMcastAddr);
+    copyToMessage(reply.mcastAddr,&config->dataMcastAddr,
+		  config->net_if->family);
     /*reply.mcastAddress = mcastAddress;*/
-    rgWaitAll(config, sock, client->sin_addr.s_addr, sizeof(reply));
+    rgWaitAll(config, sock, getIpv4Addr(client), sizeof(reply));
     if(SEND(sock, reply, *client) < 0) {
 	perror("reply add new client");
 	return -1;
@@ -92,10 +93,11 @@ void sendHello(struct net_config *net_config, int sock,
 	hello.opCode = htons(CMD_HELLO);
     hello.reserved = 0;
     hello.capabilities = htonl(net_config->capabilities);
-    copyToMessage(hello.mcastAddr,&net_config->dataMcastAddr);
+    copyToMessage(hello.mcastAddr,&net_config->dataMcastAddr,
+		  net_config->net_if->family);
     assert(net_config->blockSize <= UINT16_MAX);
     hello.blockSize = htons((uint16_t)net_config->blockSize);
-    rgWaitAll(net_config, sock, net_config->controlMcastAddr.sin_addr.s_addr,
+    rgWaitAll(net_config, sock, getIpv4Addr(&net_config->controlMcastAddr),
 	      sizeof(hello));
     BCAST_CONTROL(sock, hello);
 }
@@ -163,7 +165,7 @@ static int mainDispatcher(int *fd, int nr,
 			  console_t **console, int *tries,
 			  time_t *firstConnected)
 {
-    struct sockaddr_in client;
+    struct sockaddr_storage client;
     union message fromClient;
     fd_set read_set;
     unsigned int ret;
@@ -290,7 +292,17 @@ static int mainDispatcher(int *fd, int nr,
 int udpc_openMainSenderSock(struct net_config *net_config,
 			    const char *ifName)
 {
-    net_config->net_if = getNetIf(ifName);
+    /* The addresses given choose the address family of the session.
+     * Without any, getNetIf() chooses it from the interface. */
+    int family = getAddrFamily(net_config->mcastRdv);
+    int dataFamily = ipIsZero(&net_config->dataMcastAddr) ?
+	AF_UNSPEC : net_config->dataMcastAddr.ss_family;
+    if(family == AF_UNSPEC)
+	family = dataFamily;
+    else if(dataFamily != AF_UNSPEC && dataFamily != family)
+	udpc_fatal(1, "mcast-rdv-address and mcast-data-address are not "
+		   "the same address family\n");
+    net_config->net_if = getNetIf(ifName, family);
     return makeSocket(ADDR_TYPE_UCAST,
 		      net_config->net_if,
 		      NULL,
@@ -303,7 +315,7 @@ int startSender(struct disk_config *disk_config,
 		struct stat_config *stat_config,
 		int mainSock)
 {
-    char ipBuffer[16];
+    char ipBuffer[INET6_ADDRSTRLEN];
     int tries;
     int r; /* return value for maindispatch. If 1, start transfer */
     int j;
@@ -344,16 +356,20 @@ int startSender(struct disk_config *disk_config,
     if(net_config->requestedBufSize)
 	setSendBuf(sock[0], net_config->requestedBufSize);
 
-    net_config->controlMcastAddr.sin_addr.s_addr =0;
-    if(net_config->ttl == 1 && net_config->mcastRdv == NULL) {
+    clearIp(&net_config->controlMcastAddr);
+    /* IPv6 has no broadcast: it uses the default multicast group of
+     * getMcastAllAddress() below instead */
+    if(net_config->ttl == 1 && net_config->mcastRdv == NULL &&
+       net_config->net_if->family == AF_INET) {
 	getBroadCastAddress(net_config->net_if,
 			    &net_config->controlMcastAddr,
 			    RECEIVER_PORT(net_config->portBase));
 	setSocketToBroadcast(sock[0]);
-    } 
+    }
 
-    if(net_config->controlMcastAddr.sin_addr.s_addr == 0) {
-	getMcastAllAddress(&net_config->controlMcastAddr,
+    if(ipIsZero(&net_config->controlMcastAddr)) {
+	getMcastAllAddress(net_config->net_if,
+			   &net_config->controlMcastAddr,
 			   net_config->mcastRdv,
 			   RECEIVER_PORT(net_config->portBase));
 	/* Only do the following if controlMcastAddr is indeed an

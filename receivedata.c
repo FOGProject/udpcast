@@ -945,7 +945,7 @@ static void closeAllExcept(struct clientState *clst, int fd) {
 static ssize_t dispatchMessage(struct clientState *clst)
 {
     ssize_t ret;
-    struct sockaddr_in lserver;
+    struct sockaddr_storage lserver;
     struct fifo *fifo = clst->fifo;
     int fd = -1;
     struct client_config *client_config = clst->client_config;
@@ -965,7 +965,7 @@ static ssize_t dispatchMessage(struct clientState *clst)
     clst->data_hdr.msg_iovlen = 2;
 
     clst->data_hdr.msg_name = &lserver;
-    clst->data_hdr.msg_namelen = sizeof(struct sockaddr_in);
+    clst->data_hdr.msg_namelen = sizeof(lserver);
 
     while(clst->endReached || clst->netEndReached) {
 	int oldEndReached = clst->endReached;
@@ -1091,7 +1091,7 @@ static ssize_t dispatchMessage(struct clientState *clst)
 
     if(!udpc_isAddressEqual(&lserver, 
 			    &clst->client_config->serverAddr)) {
-	char buffer1[16], buffer2[16];
+	char buffer1[INET6_ADDRSTRLEN], buffer2[INET6_ADDRSTRLEN];
 	udpc_flprintf("Rogue packet received %s:%d, expecting %s:%d\n",
 		      udpc_getIpString(&lserver, buffer1), getPort(&lserver),
 		      udpc_getIpString(&clst->client_config->serverAddr, buffer2),

@@ -50,6 +50,11 @@ typedef unsigned long in_addr_t;
 typedef unsigned short in_port_t;
 #endif
 
+/* Large enough for an IPv6 address in text form */
+#ifndef INET6_ADDRSTRLEN
+#define INET6_ADDRSTRLEN 46
+#endif
+
 #define RECEIVER_PORT(x) (x)
 #define SENDER_PORT(x) ((x)+1)
 
@@ -90,6 +95,8 @@ typedef unsigned short in_port_t;
 #define copyToMessage udpc_copyToMessage
 #define copyFromMessage udpc_copyFromMessage
 #define isAddressEqual udpc_isAddressEqual
+#define getAddrFamily udpc_getAddrFamily
+#define getIpv4Addr udpc_getIpv4Addr
 #define parseSize udpc_parseSize
 
 #define zeroSockArray udpc_zeroSockArray
@@ -113,6 +120,15 @@ struct net_if {
     struct in_addr addr;
     struct in_addr bcast;
     const char *name;
+    /* The new fields stay above "index": SIOCGIFINDEX is defined only
+     * in files that include the ioctl headers first, so the struct
+     * layout after that point differs between files. */
+    /* AF_INET or AF_INET6: the address family of the whole session */
+    int family;
+    /* IPv6 only: the address, and the interface index used for
+     * multicast and for the scope of link-local addresses */
+    struct in6_addr addr6;
+    unsigned int ifindex6;
 #ifdef SIOCGIFINDEX
     int index;
 #endif
@@ -129,30 +145,34 @@ void doAutoRateLimit(int sock, int dir, int qsize, int size);
 
 int makeSockAddr(char *hostname, in_port_t port, struct sockaddr_in *addr);
 
-int getMyAddress(net_if_t *net_if, struct sockaddr_in *addr);
+/* Addresses are held in a sockaddr_storage, so that one variable can hold
+ * either an IPv4 or an IPv6 address. ss_family tells which. */
+int getMyAddress(net_if_t *net_if, struct sockaddr_storage *addr);
 int getBroadCastAddress(net_if_t *net_if,
-			struct sockaddr_in *addr, in_port_t port);
-int getMcastAllAddress(struct sockaddr_in *addr,
+			struct sockaddr_storage *addr, in_port_t port);
+int getMcastAllAddress(net_if_t *net_if, struct sockaddr_storage *addr,
 		       const char *address, in_port_t port);
 
 
-ssize_t doSend(int s, void *message, size_t len, struct sockaddr_in *to);
+ssize_t doSend(int s, void *message, size_t len, struct sockaddr_storage *to);
 ssize_t doReceive(int s, void *message, size_t len,
-		  struct sockaddr_in *from, in_port_t portBase);
+		  struct sockaddr_storage *from, in_port_t portBase);
 
 void printMyIp(net_if_t *net_if);
 
 
-int makeSocket(addr_type_t addr_type, net_if_t *net_if, 
-	       struct sockaddr_in *tmpl, in_port_t port,
-	       struct in_addr *src);
+int makeSocket(addr_type_t addr_type, net_if_t *net_if,
+	       struct sockaddr_storage *tmpl, in_port_t port,
+	       struct sockaddr_storage *src);
 
 int setSocketToBroadcast(int sock);
 int setTtl(int sock, int ttl);
 
-int setMcastDestination(int,net_if_t *,struct sockaddr_in *);
+int setMcastDestination(int,net_if_t *,struct sockaddr_storage *);
 int isFullDuplex(int sock, const char *ifName);
-net_if_t *getNetIf(const char *ifName);
+/* family is AF_INET, AF_INET6, or AF_UNSPEC to choose from the
+ * interface */
+net_if_t *getNetIf(const char *ifName, int family);
 
 int getSendBuf(int sock);
 void setSendBuf(int sock, unsigned int bufsize);
@@ -169,23 +189,32 @@ void setRcvBuf(int sock, unsigned int bufsize);
 #define BCAST_CONTROL(s, msg) \
 	doSend(s, &msg, sizeof(msg), &net_config->controlMcastAddr)
 
-unsigned short getPort(struct sockaddr_in *addr);
-void setPort(struct sockaddr_in *addr, unsigned short port);
-char *getIpString(struct sockaddr_in *addr, char *buffer);
-int ipIsEqual(struct sockaddr_in *left, struct sockaddr_in *right);
-int ipIsZero(struct sockaddr_in *ip);
+unsigned short getPort(struct sockaddr_storage *addr);
+void setPort(struct sockaddr_storage *addr, unsigned short port);
+/* buffer must hold INET6_ADDRSTRLEN bytes */
+char *getIpString(struct sockaddr_storage *addr, char *buffer);
+int ipIsEqual(struct sockaddr_storage *left, struct sockaddr_storage *right);
+int ipIsZero(struct sockaddr_storage *ip);
 
-void clearIp(struct sockaddr_in *addr);
-void setIpFromString(struct sockaddr_in *addr, char *ip);
+void clearIp(struct sockaddr_storage *addr);
+void setIpFromString(struct sockaddr_storage *addr, char *ip);
 
-void copyIpFrom(struct sockaddr_in *dst, struct sockaddr_in *src);
+void copyIpFrom(struct sockaddr_storage *dst, struct sockaddr_storage *src);
 
-void getDefaultMcastAddress(net_if_t *net_if, struct sockaddr_in *mcast);
+void getDefaultMcastAddress(net_if_t *net_if, struct sockaddr_storage *mcast);
 
-void copyToMessage(unsigned char *dst, struct sockaddr_in *src);
-void copyFromMessage(struct sockaddr_in *dst, unsigned char *src);
+void copyToMessage(unsigned char *dst, struct sockaddr_storage *src,
+		   int family);
+void copyFromMessage(struct sockaddr_storage *dst, unsigned char *src,
+		     int family);
 
-int isAddressEqual(struct sockaddr_in *a, struct sockaddr_in *b);
+int isAddressEqual(struct sockaddr_storage *a, struct sockaddr_storage *b);
+
+/* AF_INET or AF_INET6 for a numeric address, AF_UNSPEC otherwise */
+int getAddrFamily(const char *address);
+/* The IPv4 address, or 0 for IPv6. For the rate governor interface,
+ * which passes an in_addr_t. */
+in_addr_t getIpv4Addr(struct sockaddr_storage *addr);
 
 unsigned int parseSize(char *sizeString);
 
@@ -195,7 +224,7 @@ int prepareForSelect(int *socks, int nr, fd_set *read_set);
 int getSelectedSock(int *socks, int nr, fd_set *read_set);
 void closeSock(int *socks, int nr, int target);
 
-int isMcastAddress(struct sockaddr_in *addr);
+int isMcastAddress(struct sockaddr_storage *addr);
 
 int udpc_socklibFatal(int code);
 

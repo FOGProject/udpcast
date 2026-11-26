@@ -23,17 +23,17 @@ typedef struct participantsDb *participantsDb_t;
 
 int udpc_isParticipantValid(participantsDb_t, uint32_t slot);
 int udpc_removeParticipant(participantsDb_t, uint32_t slot);
-uint32_t udpc_lookupParticipant(participantsDb_t, struct sockaddr_in *addr);
+uint32_t udpc_lookupParticipant(participantsDb_t, struct sockaddr_storage *addr);
 uint32_t udpc_nrParticipants(participantsDb_t);
 uint32_t udpc_addParticipant(participantsDb_t,
-			     struct sockaddr_in *addr, 
+			     struct sockaddr_storage *addr, 
 			     uint32_t capabilities, 
 			     unsigned int rcvbuf,
 			int pointopoint);
 participantsDb_t udpc_makeParticipantsDb(void);
 uint32_t udpc_getParticipantCapabilities(participantsDb_t db, uint32_t i);
 unsigned int udpc_getParticipantRcvBuf(participantsDb_t db, uint32_t i);
-struct sockaddr_in *udpc_getParticipantIp(participantsDb_t db, uint32_t i);
+struct sockaddr_storage *udpc_getParticipantIp(participantsDb_t db, uint32_t i);
 void udpc_printNotSet(participantsDb_t db, char *d);
 void udpc_printSet(participantsDb_t db, char *d);
 

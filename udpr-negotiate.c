@@ -118,13 +118,13 @@ int startReceiver(int doWarn,
 		  struct stat_config *stat_config,
 		  const char *ifName)
 {
-    char ipBuffer[16];
+    char ipBuffer[INET6_ADDRSTRLEN];
     union serverControlMsg Msg;
     int connectReqSent=0;
     struct client_config client_config;
     int outFile=1;
     int pipedOutFile;
-    struct sockaddr_in myIp;
+    struct sockaddr_storage myIp;
     int pipePid = 0;
     int origOutFile;
     int haveServerAddress;
@@ -132,7 +132,9 @@ int startReceiver(int doWarn,
 
     client_config.sender_is_newgen = 0;
 
-    net_config->net_if = getNetIf(ifName);
+    /* The rendezvous address, if given, chooses the address family.
+     * Without it, getNetIf() chooses it from the interface. */
+    net_config->net_if = getNetIf(ifName, getAddrFamily(net_config->mcastRdv));
     zeroSockArray(client_config.socks, NR_CLIENT_SOCKS);
 
     client_config.S_UCAST = makeSocket(ADDR_TYPE_UCAST,
@@ -144,13 +146,17 @@ int startReceiver(int doWarn,
 				       0, RECEIVER_PORT(net_config->portBase),
 				       NULL);
 
-    if(net_config->ttl == 1 && net_config->mcastRdv == NULL) {
+    /* IPv6 has no broadcast: it uses the default multicast group of
+     * getMcastAllAddress() below instead */
+    if(net_config->ttl == 1 && net_config->mcastRdv == NULL &&
+       net_config->net_if->family == AF_INET) {
 	getBroadCastAddress(net_config->net_if,
 			    &net_config->controlMcastAddr,
 			    SENDER_PORT(net_config->portBase));
 	setSocketToBroadcast(client_config.S_UCAST);
     } else {
-	getMcastAllAddress(&net_config->controlMcastAddr,
+	getMcastAllAddress(net_config->net_if,
+			   &net_config->controlMcastAddr,
 			   net_config->mcastRdv,
 			   SENDER_PORT(net_config->portBase));
 	if(isMcastAddress(&net_config->controlMcastAddr)) {
@@ -222,7 +228,8 @@ int startReceiver(int doWarn,
 		if(ntohl(Msg.connectReply.capabilities) & CAP_NEW_GEN) {
 		    client_config.sender_is_newgen = 1;
 		    copyFromMessage(&net_config->dataMcastAddr,
-				    Msg.connectReply.mcastAddr);
+				    Msg.connectReply.mcastAddr,
+				    client_config.serverAddr.ss_family);
 		}
 		if (client_config.clientNumber == UINT32_MAX) {
 		    udpc_fatal(1, "Too many clients already connected\n");
@@ -238,7 +245,8 @@ int startReceiver(int doWarn,
 		if(ntohl(Msg.hello.capabilities) & CAP_NEW_GEN) {
 		    client_config.sender_is_newgen = 1;
 		    copyFromMessage(&net_config->dataMcastAddr,
-				    Msg.hello.mcastAddr);
+				    Msg.hello.mcastAddr,
+				    client_config.serverAddr.ss_family);
 		    net_config->blockSize = ntohs(Msg.hello.blockSize);
 		    if(ntohl(Msg.hello.capabilities) & CAP_ASYNC)
 			net_config->flags |= FLAG_PASSIVE;
@@ -279,7 +287,7 @@ int startReceiver(int doWarn,
 	  makeSocket(ADDR_TYPE_MCAST, net_config->net_if, 
 		     &net_config->dataMcastAddr, 
 		     RECEIVER_PORT(net_config->portBase),
-		     &client_config.serverAddr.sin_addr);
+		     &client_config.serverAddr);
     }
 
 
