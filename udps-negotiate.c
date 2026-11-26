@@ -44,7 +44,7 @@ static int isPointToPoint(participantsDb_t db, int flags) {
 static int sendConnectionReply(participantsDb_t db,
 			       int sock,
 			       struct net_config *config,
-			       struct sockaddr_storage *client,
+			       struct sockaddr_storage *client, 
 			       unsigned int capabilities,
 			       unsigned int rcvbuf) {
     struct connectReply reply;
@@ -365,7 +365,7 @@ int startSender(struct disk_config *disk_config,
 			    &net_config->controlMcastAddr,
 			    RECEIVER_PORT(net_config->portBase));
 	setSocketToBroadcast(sock[0]);
-    }
+    } 
 
     if(ipIsZero(&net_config->controlMcastAddr)) {
 	getMcastAllAddress(net_config->net_if,

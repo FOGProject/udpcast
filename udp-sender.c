@@ -664,8 +664,12 @@ int main(int argc, char **argv)
      * header. The IPv6 header is 40 bytes, so take 20 off the default,
      * or every data packet would be fragmented. The receivers learn the
      * block size from the sender. */
+#ifdef UDPC_IPV6
     if(net_config.net_if->family == AF_INET6 && !blockSizeSupplied)
 	net_config.blockSize = 1436;
+#else
+    (void) blockSizeSupplied;
+#endif
 
 #ifdef HAVE_DAEMON
     if(daemon_mode == 2) {

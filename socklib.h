@@ -28,6 +28,11 @@
 #include <winsock2.h>
 #endif
 
+#ifdef __MINGW32__
+/* socklen_t, for getSockLen() */
+#include <ws2tcpip.h>
+#endif
+
 #ifdef HAVE_SYS_UIO_H
 #include <sys/uio.h>
 #endif
@@ -53,6 +58,14 @@ typedef unsigned short in_port_t;
 /* Large enough for an IPv6 address in text form */
 #ifndef INET6_ADDRSTRLEN
 #define INET6_ADDRSTRLEN 46
+#endif
+
+/* IPv6 needs the address family and these functions. Without them the
+ * build is IPv4-only, and behaves as before. */
+#if defined(AF_INET6) && defined(HAVE_INET_PTON) && \
+    defined(HAVE_INET_NTOP) && defined(HAVE_IFADDRS_H) && \
+    defined(HAVE_GETIFADDRS) && defined(HAVE_IF_NAMETOINDEX)
+# define UDPC_IPV6 1
 #endif
 
 #define RECEIVER_PORT(x) (x)
@@ -97,6 +110,7 @@ typedef unsigned short in_port_t;
 #define isAddressEqual udpc_isAddressEqual
 #define getAddrFamily udpc_getAddrFamily
 #define getIpv4Addr udpc_getIpv4Addr
+#define getSockLen udpc_getSockLen
 #define parseSize udpc_parseSize
 
 #define zeroSockArray udpc_zeroSockArray
@@ -125,10 +139,12 @@ struct net_if {
      * layout after that point differs between files. */
     /* AF_INET or AF_INET6: the address family of the whole session */
     int family;
+#ifdef UDPC_IPV6
     /* IPv6 only: the address, and the interface index used for
      * multicast and for the scope of link-local addresses */
     struct in6_addr addr6;
     unsigned int ifindex6;
+#endif
 #ifdef SIOCGIFINDEX
     int index;
 #endif
@@ -161,7 +177,7 @@ ssize_t doReceive(int s, void *message, size_t len,
 void printMyIp(net_if_t *net_if);
 
 
-int makeSocket(addr_type_t addr_type, net_if_t *net_if,
+int makeSocket(addr_type_t addr_type, net_if_t *net_if, 
 	       struct sockaddr_storage *tmpl, in_port_t port,
 	       struct sockaddr_storage *src);
 
@@ -197,7 +213,7 @@ int ipIsEqual(struct sockaddr_storage *left, struct sockaddr_storage *right);
 int ipIsZero(struct sockaddr_storage *ip);
 
 void clearIp(struct sockaddr_storage *addr);
-void setIpFromString(struct sockaddr_storage *addr, char *ip);
+void setIpFromString(struct sockaddr_storage *addr, const char *ip);
 
 void copyIpFrom(struct sockaddr_storage *dst, struct sockaddr_storage *src);
 
@@ -215,6 +231,8 @@ int getAddrFamily(const char *address);
 /* The IPv4 address, or 0 for IPv6. For the rate governor interface,
  * which passes an in_addr_t. */
 in_addr_t getIpv4Addr(struct sockaddr_storage *addr);
+/* Length to pass to bind(), sendto() and sendmsg() for this address */
+socklen_t getSockLen(struct sockaddr_storage *addr);
 
 unsigned int parseSize(char *sizeString);
 

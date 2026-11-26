@@ -207,8 +207,7 @@ static int sendRawData(int sock,
     iov[1].iov_len = dataSize;
 
     hdr.msg_name = &config->dataMcastAddr;
-    hdr.msg_namelen = config->dataMcastAddr.ss_family == AF_INET6 ?
-	sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+    hdr.msg_namelen = getSockLen(&config->dataMcastAddr);
     hdr.msg_iov = iov;
     hdr.msg_iovlen  = 2;
     initMsgHdr(&hdr);
