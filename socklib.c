@@ -234,11 +234,14 @@ static int parseIp6(const char *text, struct in6_addr *addr,
 	return 0;
     if(percent != NULL) {
 	char *end;
-	unsigned long index = strtoul(percent + 1, &end, 10);
+	unsigned long index;
 	/* A numeric scope is digits only and fits an interface index.
-	 * strtoul alone would take a sign or spaces, and wrap. */
+	 * strtoul alone would take a sign or spaces, and wrap. ERANGE
+	 * catches an overflow where unsigned long is 32 bits. */
+	errno = 0;
+	index = strtoul(percent + 1, &end, 10);
 	if(isdigit((unsigned char) percent[1]) && *end == '\0') {
-	    if(index == 0 || index > UINT32_MAX)
+	    if(errno == ERANGE || index == 0 || index > UINT32_MAX)
 		return 0;
 	    *scope = (uint32_t) index;
 	} else
