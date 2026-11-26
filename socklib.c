@@ -4,6 +4,8 @@
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
+#include <stdint.h>
 #include <errno.h>
 
 #include <fcntl.h>
@@ -233,9 +235,13 @@ static int parseIp6(const char *text, struct in6_addr *addr,
     if(percent != NULL) {
 	char *end;
 	unsigned long index = strtoul(percent + 1, &end, 10);
-	if(percent[1] != '\0' && *end == '\0')
+	/* A numeric scope is digits only and fits an interface index.
+	 * strtoul alone would take a sign or spaces, and wrap. */
+	if(isdigit((unsigned char) percent[1]) && *end == '\0') {
+	    if(index == 0 || index > UINT32_MAX)
+		return 0;
 	    *scope = (uint32_t) index;
-	else
+	} else
 	    *scope = if_nametoindex(percent + 1);
 	if(*scope == 0)
 	    return 0;
@@ -302,8 +308,14 @@ static int initSockAddress(addr_type_t addr_type,
 	case ADDR_TYPE_MCAST:
 	    if(mcast) {
 		addr6->sin6_addr = getSockaddrIn6(mcast)->sin6_addr;
-		/* A scope given in the text (fe80::1%eth0) wins */
+		/* A scope given in the text (ff02::1%eth0) is kept. The
+		 * group join and the send use the interface, so the two
+		 * must name the same one. */
 		addr6->sin6_scope_id = getSockaddrIn6(mcast)->sin6_scope_id;
+		if(addr6->sin6_scope_id != 0 && net_if &&
+		   net_if->ifindex6 != 0 &&
+		   addr6->sin6_scope_id != net_if->ifindex6)
+		    udpc_fatal(1, "Address scope and interface differ\n");
 	    }
 	    break;
 	}
@@ -791,7 +803,11 @@ static net_if_t *getNetIf6(const char *wanted, int mustFind) {
 	/* No "zero address" rung: getifaddrs() never lists :: */
 	goodness = ifGoodness(wanted, wantedLen, ifa->ifa_name,
 			      isAddress &&
-			      IN6_ARE_ADDR_EQUAL(iaddr, &wantedAddress),
+			      IN6_ARE_ADDR_EQUAL(iaddr, &wantedAddress) &&
+			      /* The same link-local can sit on two
+			       * interfaces; a scope picks one of them */
+			      (wantedScope == 0 ||
+			       if_nametoindex(ifa->ifa_name) == wantedScope),
 			      0, IN6_IS_ADDR_LOOPBACK(iaddr));
 	if(goodness < 0)
 	    continue;
