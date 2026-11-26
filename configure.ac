@@ -40,6 +40,8 @@ AC_CHECK_HEADERS(net/if.h netinet/in.h, [], [],
 #endif
 ])
 AC_CHECK_HEADERS(termios.h sys/termios.h, [break])
+dnl getifaddrs() lists IPv6 addresses; SIOCGIFCONF lists only IPv4 ones
+AC_CHECK_HEADERS(ifaddrs.h)
 
 dnl Check for structures
 AC_CHECK_MEMBERS([struct ip_mreqn.imr_ifindex],[],[],[#ifdef HAVE_NETINET_IN_H
@@ -89,6 +91,8 @@ AC_STRUCT_TM
 
 dnl Checks for library functions.
 AC_CHECK_FUNCS(atexit tcsetattr lseek64 snprintf inet_pton inet_aton getopt_long dlsym strtoull strndup)
+dnl IPv6 needs these too; without them the build is IPv4-only
+AC_CHECK_FUNCS(inet_ntop getifaddrs if_nametoindex)
 
 [
 host_os0=`echo $host_os | sed 's/-/_/g'`
