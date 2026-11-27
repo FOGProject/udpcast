@@ -1,0 +1,48 @@
+name: build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The same steps the fogproject installer runs (configureUDPCast):
+    # ./configure, then make. No autoreconf: the tree carries the generated
+    # configure, and that is what both consumers build from.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: configure
+        run: ./configure
+
+      # Without these, configure compiles the IPv6 code out and the build
+      # stays IPv4 only, with no error.
+      - name: configure found the IPv6 functions
+        run: |
+          grep -q '^#define HAVE_GETIFADDRS 1' config.h
+          grep -q '^#define HAVE_IF_NAMETOINDEX 1' config.h
+
+      - name: make
+        run: make udp-sender udp-receiver
+
+      - name: both binaries carry the IPv6 code
+        run: |
+          for b in udp-sender udp-receiver; do
+            grep -aq 'No suitable IPv6 network interface found' "$b" \
+              || { echo "::error::$b has no IPv6 support"; exit 1; }
+          done
+
+      - name: release asset builds and is reproducible
+        run: |
+          git tag ci-check
+          mkdir a b
+          ./make-release.sh ci-check a >/dev/null
+          ./make-release.sh ci-check b >/dev/null
+          cmp a/udpcast-ci-check.tar.gz b/udpcast-ci-check.tar.gz
