@@ -2,6 +2,9 @@ name: build
 
 on:
   pull_request:
+  # The merge queue tests its temporary merge ref with this event. Without it
+  # the required check never reports there, and the entry is ejected.
+  merge_group:
   push:
     branches: [main]
 
